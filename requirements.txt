@@ -5,6 +5,10 @@ pywin32>=306; sys_platform == "win32"
 
 # 2. A3 打印级 PDF 任务表/甘特图（所有平台；非 Windows 自动回退到可用中文字体或内建 CID 字体）
 reportlab>=4.0
+# 2b. Linux/macOS：直接从 .mpp 生成 ASC 对内版 A3 甘特（无需 MS Project COM）
+mpxj>=14.0
+JPype1>=1.5
+matplotlib>=3.8
 
 # 3. 高层汇报级单页 PPTX 演示文稿生成
 python-pptx>=1.0.2
