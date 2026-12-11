@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 """Adjust ASC MPP schedule: 5-month fit-out, pull tender/permit, keep move ≤ Mar 2028.
 
-Client red line: no procurement activity in February (calendar month). Long-lead
-procurement / production / fabrication tasks are pushed entirely out of February.
+Client red lines for February (calendar month):
+- no long-lead procurement / production / fabrication
+- no tender-package activity that makes the client act (all 邀约包)
 
 Reads .mpp via MPXJ, applies duration/predecessor overrides, forward-schedules ASAP
 on task calendars, writes MSPDI XML (open in MS Project → Save As .mpp) plus a
@@ -52,9 +53,16 @@ CNY_WINDOWS = [
     (date(2028, 1, 25), date(2028, 2, 9)),
 ]
 
-# Client red line: 采购 must not touch February. Phase root + name keywords.
-PROCUREMENT_ROOT_IDS = {104}  # 3.0 长周期物资采购阶段
-PROCUREMENT_NAME_KEYS = ("采购", "生产", "排产")
+# Client red line: February blackout for procurement AND all tender packages
+# (邀约包不得在二月让客户做事).
+FEB_BLACKOUT_ROOT_IDS = {
+    24,   # 2.0 邀约阶段（含家具/弱电/安防/施工/IBMS 等全部邀约包）
+    104,  # 3.0 长周期物资采购阶段
+}
+FEB_BLACKOUT_NAME_KEYS = (
+    "采购", "生产", "排产",
+    "邀约", "RFP", "LOA", "Best offer", "资格预审", "短名单", "长名单",
+)
 
 
 def _feb_range(year: int) -> tuple[date, date]:
@@ -78,18 +86,22 @@ def _first_workday_on_or_after(d: date, natural: bool) -> date:
     return d
 
 
-def _is_procurement_task(tid: int, tasks: dict) -> bool:
+def _is_feb_blackout_task(tid: int, tasks: dict) -> bool:
+    """True for tender packages + procurement (client must not act in February)."""
     t = tasks.get(tid)
     if not t:
         return False
     name = t.get("name") or ""
-    if any(k in name for k in PROCUREMENT_NAME_KEYS):
+    if any(k in name for k in FEB_BLACKOUT_NAME_KEYS):
+        return True
+    # contract signing inside tender packages (not lease 租赁合同)
+    if "合同签署" in name and "租赁" not in name:
         return True
     seen = set()
     cur = tid
     while cur and cur not in seen:
         seen.add(cur)
-        if cur in PROCUREMENT_ROOT_IDS:
+        if cur in FEB_BLACKOUT_ROOT_IDS:
             return True
         cur = tasks.get(cur, {}).get("parent")
     return False
@@ -108,6 +120,49 @@ def _avoid_february(start: date, finish: date, dur: float, unit: str, natural: b
         else:
             fi = _finish_from_start(st, dur, unit, natural)
     return st, fi
+
+
+EMIT_NAME_KEYS = ("RFP发出", "问卷发出", "资格预审问卷发出")
+REPLY_NAME_KEYS = ("邀约回复", "回复报价", "回复汇总", "第一轮邀约", "资格预审回复")
+
+
+def _close_jan_emit_mar_reply_gap(tid: int, scheduled: dict, tasks: dict):
+    """Delay Jan emits whose reply rounds only start in March (Feb would be active wait)."""
+    s = scheduled[tid]
+    if s.get("summary") or not s.get("start"):
+        return False
+    if not any(k in s["name"] for k in EMIT_NAME_KEYS):
+        return False
+    if s["finish"].month != 1:
+        return False
+    reply_starts = []
+    for sid, succ in scheduled.items():
+        if succ.get("summary") or not succ.get("start"):
+            continue
+        preds = succ.get("preds") or tasks.get(sid, {}).get("preds") or []
+        if not any(p == tid for p, _, _ in preds):
+            continue
+        if any(k in succ["name"] for k in REPLY_NAME_KEYS) or "回复" in succ["name"]:
+            reply_starts.append(succ["start"])
+    if not reply_starts:
+        return False
+    earliest_reply = min(reply_starts)
+    if earliest_reply.month < 3:
+        return False
+    natural = bool(s.get("cal_name") and "自然日" in (s.get("cal_name") or ""))
+    new_start = _first_workday_on_or_after(date(s["start"].year, 3, 1), natural)
+    if earliest_reply >= new_start:
+        # emit on/before reply start
+        new_start = min(new_start, earliest_reply)
+        new_start = _first_workday_on_or_after(new_start, natural)
+    if s.get("milestone") or s["dur"] == 0:
+        new_finish = new_start
+    else:
+        new_finish = _finish_from_start(new_start, s["dur"], s["unit"], natural)
+    if new_start == s["start"]:
+        return False
+    s["start"], s["finish"] = new_start, new_finish
+    return True
 
 
 def _ensure_mpxj():
@@ -321,8 +376,9 @@ def load_and_schedule(mpp_path: str):
         if earliest is None:
             earliest = t["orig_start"]
 
-        # Client red line: procurement cannot sit in February.
-        if _is_procurement_task(tid, tasks) and earliest and earliest.month == 2:
+        # Client red line: tender packages + procurement cannot sit in February.
+        blackout = _is_feb_blackout_task(tid, tasks)
+        if blackout and earliest and earliest.month == 2:
             earliest = _first_workday_on_or_after(date(earliest.year, 3, 1), natural)
 
         milestone = (not t["summary"]) and float(t["dur"]) == 0.0
@@ -331,15 +387,80 @@ def load_and_schedule(mpp_path: str):
         else:
             st = earliest
             fi = _finish_from_start(st, t["dur"], t["unit"], natural)
-        if _is_procurement_task(tid, tasks) and st and fi:
+        if blackout and st and fi:
             st, fi = _avoid_february(st, fi, t["dur"], t["unit"], natural, milestone)
         scheduled[tid] = {
             **t,
             "start": st,
             "finish": fi,
             "milestone": milestone,
-            "procurement": _is_procurement_task(tid, tasks),
+            "feb_blackout": blackout,
         }
+
+    # Close Jan-emit → Mar-reply gaps (Feb would be implicit client work), then re-forward.
+    for _ in range(6):
+        moved = False
+        for tid in order:
+            if _close_jan_emit_mar_reply_gap(tid, scheduled, tasks):
+                moved = True
+        # Re-forward ASAP, but never pull a blackout emit back into January
+        # when its reply round lives in March+.
+        for tid in order:
+            s = scheduled[tid]
+            if s.get("summary"):
+                continue
+            natural = bool(s.get("cal_name") and "自然日" in (s.get("cal_name") or ""))
+            blackout = _is_feb_blackout_task(tid, tasks)
+            earliest = None
+            for pid, rtype, lag in s.get("preds") or []:
+                if pid not in scheduled:
+                    continue
+                ps, pf = scheduled[pid]["start"], scheduled[pid]["finish"]
+                if ps is None or pf is None:
+                    continue
+                if rtype == "FS":
+                    base = pf
+                    if lag:
+                        base = _shift_workdays(pf, int(lag), natural)
+                    cand = base + timedelta(days=1)
+                    while not _is_workday(cand, natural):
+                        cand += timedelta(days=1)
+                    earliest = cand if earliest is None else max(earliest, cand)
+                elif rtype == "SS":
+                    cand = ps
+                    if lag:
+                        cand = _shift_workdays(ps, int(lag), natural)
+                    while not _is_workday(cand, natural):
+                        cand += timedelta(days=1)
+                    earliest = cand if earliest is None else max(earliest, cand)
+            if earliest is None:
+                continue
+            # Keep delayed emits in March when reply rounds are in March+
+            if blackout and any(k in s["name"] for k in EMIT_NAME_KEYS) and earliest.month == 1:
+                reply_starts = [
+                    scheduled[sid]["start"]
+                    for sid, succ in scheduled.items()
+                    if not succ.get("summary") and succ.get("start")
+                    and any(p == tid for p, _, _ in (succ.get("preds") or []))
+                    and (any(k in succ["name"] for k in REPLY_NAME_KEYS) or "回复" in succ["name"])
+                ]
+                if reply_starts and min(reply_starts).month >= 3:
+                    earliest = max(earliest, _first_workday_on_or_after(date(earliest.year, 3, 1), natural))
+            if blackout and earliest.month == 2:
+                earliest = _first_workday_on_or_after(date(earliest.year, 3, 1), natural)
+            milestone = s.get("milestone", False)
+            if milestone or s["dur"] == 0:
+                st = fi = earliest
+            else:
+                st = earliest
+                fi = _finish_from_start(st, s["dur"], s["unit"], natural)
+            if blackout:
+                st, fi = _avoid_february(st, fi, s["dur"], s["unit"], natural, milestone)
+            if st != s["start"] or fi != s["finish"]:
+                s["start"], s["finish"] = st, fi
+                moved = True
+        if not moved:
+            break
 
     # Roll up summaries from children
     children = defaultdict(list)
@@ -420,7 +541,7 @@ def load_and_schedule(mpp_path: str):
     # Title / notes
     props = project.getProjectProperties()
     title = str(props.getProjectTitle() or "")
-    props.setProjectTitle("爱德万测试ASC项目装修总进度表 (Advantest ASC Project Fit-out Master Schedule) V41")
+    props.setProjectTitle("爱德万测试ASC项目装修总进度表 (Advantest ASC Project Fit-out Master Schedule) V42")
 
     return project, scheduled, api
 
@@ -447,13 +568,14 @@ def write_outputs(project, scheduled, api, out_xml: str, out_json: str):
             "preds": [{"id": p, "type": t, "lag": l} for p, t, l in s.get("preds", [])],
         })
     meta = {
-        "version": "V41",
+        "version": "V42",
         "title": "爱德万测试ASC项目装修总进度计划 (对内版)",
         "adjustments": {
             "fitout_months": 5,
             "tender_compress": True,
             "permit_overlap_loa": True,
             "no_procurement_in_february": True,
+            "no_tender_client_work_in_february": True,
             "move_deadline": "2028-03-31",
         },
         "key_dates": {
