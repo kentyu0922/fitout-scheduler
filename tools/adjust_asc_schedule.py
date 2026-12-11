@@ -2,6 +2,9 @@
 # -*- coding: utf-8 -*-
 """Adjust ASC MPP schedule: 5-month fit-out, pull tender/permit, keep move ≤ Mar 2028.
 
+Client red line: no procurement activity in February (calendar month). Long-lead
+procurement / production / fabrication tasks are pushed entirely out of February.
+
 Reads .mpp via MPXJ, applies duration/predecessor overrides, forward-schedules ASAP
 on task calendars, writes MSPDI XML (open in MS Project → Save As .mpp) plus a
 task JSON used by tools/mpp_to_a3_gantt.py.
@@ -48,6 +51,63 @@ CNY_WINDOWS = [
     (date(2027, 2, 5), date(2027, 2, 20)),
     (date(2028, 1, 25), date(2028, 2, 9)),
 ]
+
+# Client red line: 采购 must not touch February. Phase root + name keywords.
+PROCUREMENT_ROOT_IDS = {104}  # 3.0 长周期物资采购阶段
+PROCUREMENT_NAME_KEYS = ("采购", "生产", "排产")
+
+
+def _feb_range(year: int) -> tuple[date, date]:
+    last = 29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28
+    return date(year, 2, 1), date(year, 2, last)
+
+
+def _overlaps_february(start: date, finish: date) -> int | None:
+    if not start or not finish:
+        return None
+    for y in range(start.year, finish.year + 1):
+        a, b = _feb_range(y)
+        if start <= b and finish >= a:
+            return y
+    return None
+
+
+def _first_workday_on_or_after(d: date, natural: bool) -> date:
+    while not _is_workday(d, natural):
+        d += timedelta(days=1)
+    return d
+
+
+def _is_procurement_task(tid: int, tasks: dict) -> bool:
+    t = tasks.get(tid)
+    if not t:
+        return False
+    name = t.get("name") or ""
+    if any(k in name for k in PROCUREMENT_NAME_KEYS):
+        return True
+    seen = set()
+    cur = tid
+    while cur and cur not in seen:
+        seen.add(cur)
+        if cur in PROCUREMENT_ROOT_IDS:
+            return True
+        cur = tasks.get(cur, {}).get("parent")
+    return False
+
+
+def _avoid_february(start: date, finish: date, dur: float, unit: str, natural: bool, milestone: bool):
+    """Push task wholly after February if it would overlap the procurement blackout."""
+    st, fi = start, finish
+    for _ in range(4):
+        y = _overlaps_february(st, fi)
+        if y is None:
+            return st, fi
+        st = _first_workday_on_or_after(date(y, 3, 1), natural)
+        if milestone or dur == 0:
+            fi = st
+        else:
+            fi = _finish_from_start(st, dur, unit, natural)
+    return st, fi
 
 
 def _ensure_mpxj():
@@ -261,13 +321,25 @@ def load_and_schedule(mpp_path: str):
         if earliest is None:
             earliest = t["orig_start"]
 
+        # Client red line: procurement cannot sit in February.
+        if _is_procurement_task(tid, tasks) and earliest and earliest.month == 2:
+            earliest = _first_workday_on_or_after(date(earliest.year, 3, 1), natural)
+
         milestone = (not t["summary"]) and float(t["dur"]) == 0.0
         if milestone:
             st = fi = earliest
         else:
             st = earliest
             fi = _finish_from_start(st, t["dur"], t["unit"], natural)
-        scheduled[tid] = {**t, "start": st, "finish": fi, "milestone": milestone}
+        if _is_procurement_task(tid, tasks) and st and fi:
+            st, fi = _avoid_february(st, fi, t["dur"], t["unit"], natural, milestone)
+        scheduled[tid] = {
+            **t,
+            "start": st,
+            "finish": fi,
+            "milestone": milestone,
+            "procurement": _is_procurement_task(tid, tasks),
+        }
 
     # Roll up summaries from children
     children = defaultdict(list)
@@ -348,8 +420,7 @@ def load_and_schedule(mpp_path: str):
     # Title / notes
     props = project.getProjectProperties()
     title = str(props.getProjectTitle() or "")
-    if "V40" not in title:
-        props.setProjectTitle("爱德万测试ASC项目装修总进度表 (Advantest ASC Project Fit-out Master Schedule) V40")
+    props.setProjectTitle("爱德万测试ASC项目装修总进度表 (Advantest ASC Project Fit-out Master Schedule) V41")
 
     return project, scheduled, api
 
@@ -376,12 +447,13 @@ def write_outputs(project, scheduled, api, out_xml: str, out_json: str):
             "preds": [{"id": p, "type": t, "lag": l} for p, t, l in s.get("preds", [])],
         })
     meta = {
-        "version": "V40",
+        "version": "V41",
         "title": "爱德万测试ASC项目装修总进度计划 (对内版)",
         "adjustments": {
             "fitout_months": 5,
             "tender_compress": True,
             "permit_overlap_loa": True,
+            "no_procurement_in_february": True,
             "move_deadline": "2028-03-31",
         },
         "key_dates": {
