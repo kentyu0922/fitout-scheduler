@@ -15,7 +15,8 @@
 | **`export_html.py`** | `.html` (单文件) | 纯 Python, 内嵌 SVG/JS/CSS | 遵循管理层汇报看板标准，渲染包含 KPI 卡片、方案比选矩阵、战略里程碑时间轴、Level 2 甘特图、关键路径全景导览链及合规雷达的交互式看板。 |
 | **`export_pptx.py`** | `.pptx` | python-pptx, lxml | 纯代码自动生成 16:9 极简暖白风格高层汇报级单页 Key Milestones Timeline 演示文稿，实现卡片防挤压排版与关键卡口高亮。 |
 | **`export_pdf.py`** | `.pdf` | reportlab, pythoncom | 支持 A3 横向工程任务明细报表 (`--format=table`) 与带里程碑菱形的印刷级甘特图 (`--format=gantt`) 输出。 |
-| **`../tools/mpp_to_a3_gantt.py`** | `.pdf` | mpxj, matplotlib | 跨平台直接读 `.mpp`，输出 ASC 对内版 A3 横向甘特（标识号/任务/工期/起止 + 月轴/春节停工带）；不依赖 MS Project COM。 |
+| **`../tools/mpp_to_a3_gantt.py`** | `.pdf` | mpxj, matplotlib | 跨平台直接读 `.mpp` 或调整后 JSON，输出 ASC 对内版 A3 横向甘特（标识号/任务/工期/起止 + 月轴/春节停工带）；不依赖 MS Project COM。 |
+| **`../tools/adjust_asc_schedule.py`** | `.xml` / JSON | mpxj | ASC 进度压缩：现场装修 5 个月、邀约/报审前移，目标搬迁 ≤2028-03；写出 MSPDI XML（Project 可打开另存为 `.mpp`）与任务 JSON。 |
 
 ---
 

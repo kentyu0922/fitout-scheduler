@@ -513,25 +513,91 @@ def _infer_out(mpp_path: str, out: str | None, version: str) -> str:
     return str(Path(mpp_path).with_name(f"{stamp}_ASC_____{ver}_____A3.pdf"))
 
 
+def read_tasks_json(json_path: str):
+    """Load tasks produced by tools/adjust_asc_schedule.py."""
+    import json
+    data = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    title = data.get("title") or "项目总进度计划 (对内版)"
+    version = data.get("version")
+    holidays = list(CNY_DEFAULT)
+    tasks = []
+    for row in data.get("tasks", []):
+        sd = dt.date.fromisoformat(row["start"]) if row.get("start") else None
+        fd = dt.date.fromisoformat(row["finish"]) if row.get("finish") else None
+        if not sd or not fd:
+            continue
+        unit = row.get("unit") or "d"
+        dur = row.get("dur") or 0
+        cal = row.get("cal_name") or ""
+        # format duration text consistent with MPP reader
+        if row.get("milestone") or (not row.get("summary") and float(dur) == 0):
+            dur_text = f"{int(dur)} 个工作日"
+        elif unit in ("w", "weeks"):
+            dur_text = f"{_num(dur)} 周"
+        elif unit in ("ed", "e"):
+            dur_text = f"{_num(dur)} 天"
+        elif unit in ("mo", "months"):
+            dur_text = f"{(fd - sd).days + 1} 个自然日"
+        elif "自然日" in cal:
+            dur_text = f"{_num(dur)} 个自然日"
+        elif row.get("summary"):
+            dur_text = f"{_num(dur)} 个工作日"
+        else:
+            dur_text = f"{_num(dur)} 个工作日"
+        tasks.append({
+            "id": int(row["id"]),
+            "level": int(row.get("level") or 1),
+            "name": str(row.get("name") or ""),
+            "dur_text": dur_text,
+            "start": sd,
+            "finish": fd,
+            "summary": bool(row.get("summary")),
+            "milestone": bool(row.get("milestone")),
+        })
+    return title, tasks, holidays, version
+
+
+def _num(x) -> str:
+    x = float(x)
+    return str(int(x)) if abs(x - round(x)) < 1e-6 else (f"{x:.1f}".rstrip("0").rstrip("."))
+
+
+CNY_DEFAULT = [
+    (dt.date(2027, 2, 5), dt.date(2027, 2, 20), "2027春节"),
+    (dt.date(2028, 1, 25), dt.date(2028, 2, 9), "2028春节"),
+]
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Export .mpp to ASC-style A3 Gantt PDF")
-    p.add_argument("--mpp", required=True, help="Input .mpp path")
+    p.add_argument("--mpp", default=None, help="Input .mpp path")
+    p.add_argument("--json", default=None, help="Adjusted tasks JSON from adjust_asc_schedule.py")
     p.add_argument("--out", default=None, help="Output PDF path")
     p.add_argument("--title", default=None, help="Override chart title")
     p.add_argument("--version", default=None, help="Version label, e.g. V39")
     p.add_argument("--date", default=None, help="Compile date YYYY-MM-DD (default: today)")
     args = p.parse_args(argv)
 
-    if not os.path.exists(args.mpp):
-        print(f"MPP not found: {args.mpp}", file=sys.stderr)
+    if not args.mpp and not args.json:
+        print("Provide --mpp or --json", file=sys.stderr)
         return 2
 
-    version = _infer_version(args.mpp, args.version)
-    out_path = _infer_out(args.mpp, args.out, version)
     compile_date = dt.date.fromisoformat(args.date) if args.date else dt.date.today()
+    version = args.version
+    if args.json:
+        print(f"Reading JSON: {args.json}")
+        title, tasks, holidays, json_ver = read_tasks_json(args.json)
+        version = version or json_ver or ""
+        out_path = args.out or str(Path(args.json).with_suffix(".pdf"))
+    else:
+        if not os.path.exists(args.mpp):
+            print(f"MPP not found: {args.mpp}", file=sys.stderr)
+            return 2
+        version = _infer_version(args.mpp, version)
+        out_path = _infer_out(args.mpp, args.out, version)
+        print(f"Reading MPP: {args.mpp}")
+        title, tasks, holidays = read_mpp_tasks(args.mpp)
 
-    print(f"Reading MPP: {args.mpp}")
-    title, tasks, holidays = read_mpp_tasks(args.mpp)
     if args.title:
         title = args.title
     print(f"Title: {title}")
